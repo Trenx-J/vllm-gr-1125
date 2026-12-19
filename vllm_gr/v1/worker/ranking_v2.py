@@ -137,7 +137,8 @@ def maybe_return_ranking_output_v2(
     """Build ranking output, delegating optional async D2H to the platform."""
     if not ranking_gr_model(getattr(runner, "vllm_config", None)):
         return None
-    if hidden_states is None or input_batch is None:
+    from_runner_state = hidden_states is None or input_batch is None
+    if from_runner_state:
         state = getattr(runner, "execute_model_state", None)
         if state is None:
             return None
@@ -151,7 +152,16 @@ def maybe_return_ranking_output_v2(
     if ranking_batch is None:
         ranking_batch = getattr(input_batch, _RANKING_BATCH_ATTR, None)
     if ranking_batch is None:
-        return None
+        if not from_runner_state:
+            return None
+        # A step without gr_params, for example the synthetic requests vLLM
+        # sends for its KV cache sizing warmup. Do not fall through to the
+        # native sampler: it reads the model output as vocab-sized logits, but
+        # a ranking model returns candidate scores, so its gathers run out of
+        # bounds. The forward pass has already run; consume the runner state as
+        # the native sampler would and return an output without scores.
+        runner.execute_model_state = None
+        return _package_ranking_output(runner, list(input_batch.req_ids), {}, async_output_factory)
 
     req_ids = list(input_batch.req_ids)
     if len(req_ids) != len(ranking_batch.candidate_ranges):
@@ -177,6 +187,16 @@ def maybe_return_ranking_output_v2(
             candidate_scores,
         )
 
+    return _package_ranking_output(runner, req_ids, prompt_logprobs, async_output_factory)
+
+
+def _package_ranking_output(
+    runner: Any,
+    req_ids: list[str],
+    prompt_logprobs: dict[str, Any],
+    async_output_factory: Any,
+) -> Any:
+    """Wrap per-request candidate scores, using the platform's async D2H when enabled."""
     output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs, None)
     scheduler_config = getattr(getattr(runner, "vllm_config", None), "scheduler_config", None)
     if getattr(scheduler_config, "async_scheduling", False):
